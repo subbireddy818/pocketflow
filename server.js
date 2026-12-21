@@ -5,9 +5,15 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 
 const PORT = process.env.PORT || 3456;
+const IS_VERCEL = Boolean(process.env.VERCEL || process.env.VERCEL_ENV);
 const PUBLIC_DIR = path.join(__dirname, 'public');
-const DATA_DIR = path.join(__dirname, 'data');
+const DATA_DIR = IS_VERCEL ? '/tmp/pocketflow-data' : path.join(__dirname, 'data');
 const DB_FILE = path.join(DATA_DIR, 'db.json');
+
+const KV_URL = process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL || '';
+const KV_TOKEN = process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN || '';
+const KV_DB_KEY = 'pocketflow:db:v1';
+const USE_KV = Boolean(KV_URL && KV_TOKEN);
 
 const SESSION_COOKIE_NAME = 'pocketflow_session';
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
@@ -44,7 +50,15 @@ function createEmptyDb() {
   };
 }
 
-function ensureDb() {
+function sanitizeDb(parsed) {
+  return {
+    users: Array.isArray(parsed?.users) ? parsed.users : [],
+    userData: parsed?.userData && typeof parsed.userData === 'object' ? parsed.userData : {},
+    sessions: parsed?.sessions && typeof parsed.sessions === 'object' ? parsed.sessions : {}
+  };
+}
+
+function ensureLocalDb() {
   if (!fs.existsSync(DATA_DIR)) {
     fs.mkdirSync(DATA_DIR, { recursive: true });
   }
@@ -53,23 +67,48 @@ function ensureDb() {
   }
 }
 
-function readDb() {
-  ensureDb();
+async function kvRequest(commandParts) {
+  const res = await fetch(KV_URL, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${KV_TOKEN}`,
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify(commandParts)
+  });
+  if (!res.ok) {
+    throw new Error(`KV store request failed (${res.status})`);
+  }
+  return res.json();
+}
+
+async function readDb() {
+  if (USE_KV) {
+    try {
+      const data = await kvRequest(['GET', KV_DB_KEY]);
+      if (!data?.result) return createEmptyDb();
+      return sanitizeDb(JSON.parse(data.result));
+    } catch {
+      return createEmptyDb();
+    }
+  }
+
+  ensureLocalDb();
   try {
     const raw = fs.readFileSync(DB_FILE, 'utf8');
-    const parsed = JSON.parse(raw);
-    return {
-      users: Array.isArray(parsed.users) ? parsed.users : [],
-      userData: parsed.userData && typeof parsed.userData === 'object' ? parsed.userData : {},
-      sessions: parsed.sessions && typeof parsed.sessions === 'object' ? parsed.sessions : {}
-    };
+    return sanitizeDb(JSON.parse(raw));
   } catch {
     return createEmptyDb();
   }
 }
 
-function writeDb(db) {
-  ensureDb();
+async function writeDb(db) {
+  if (USE_KV) {
+    await kvRequest(['SET', KV_DB_KEY, JSON.stringify(db)]);
+    return;
+  }
+
+  ensureLocalDb();
   const tempFile = `${DB_FILE}.tmp`;
   fs.writeFileSync(tempFile, JSON.stringify(db, null, 2), 'utf8');
   fs.renameSync(tempFile, DB_FILE);
@@ -103,6 +142,16 @@ function sendJson(res, statusCode, payload, extraHeaders = {}) {
 }
 
 function parseBody(req) {
+  if (req.body && typeof req.body === 'object') {
+    return Promise.resolve(req.body);
+  }
+  if (typeof req.body === 'string') {
+    try {
+      return Promise.resolve(req.body ? JSON.parse(req.body) : {});
+    } catch {
+      return Promise.reject(new Error('Invalid JSON'));
+    }
+  }
   return new Promise((resolve, reject) => {
     let data = '';
     req.on('data', (chunk) => {
@@ -159,14 +208,22 @@ function isValidUsername(username) {
   return /^[a-z0-9._-]{3,32}$/.test(username);
 }
 
-function buildSessionCookie(token, maxAgeSeconds) {
-  return [
+function isHttpsRequest(req) {
+  return req.headers['x-forwarded-proto'] === 'https' || Boolean(req.socket?.encrypted);
+}
+
+function buildSessionCookie(req, token, maxAgeSeconds) {
+  const parts = [
     `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
     'HttpOnly',
     'SameSite=Lax',
     'Path=/',
     `Max-Age=${maxAgeSeconds}`
-  ].join('; ');
+  ];
+  if (isHttpsRequest(req)) {
+    parts.push('Secure');
+  }
+  return parts.join('; ');
 }
 
 function issueSessionForUser(db, user) {
@@ -184,7 +241,7 @@ function issueSessionForUser(db, user) {
   return rawToken;
 }
 
-function getAuthenticatedSession(req, db) {
+async function getAuthenticatedSession(req, db) {
   const cookies = parseCookies(req);
   const rawToken = cookies[SESSION_COOKIE_NAME];
   if (!rawToken) return null;
@@ -195,7 +252,7 @@ function getAuthenticatedSession(req, db) {
 
   if (Date.now() > session.expiresAt) {
     delete db.sessions[tokenHash];
-    writeDb(db);
+    await writeDb(db);
     return null;
   }
 
@@ -285,15 +342,22 @@ function serveStatic(req, res, pathname) {
   });
 }
 
-const server = http.createServer(async (req, res) => {
+async function handleRequest(req, res) {
   const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
   const pathname = url.pathname;
 
   try {
+    if (pathname === '/api/health' && req.method === 'GET') {
+      return sendJson(res, 200, {
+        ok: true,
+        storage: USE_KV ? 'kv' : (IS_VERCEL ? 'tmp' : 'local-file')
+      });
+    }
+
     // --- Auth Routes ---
     if (pathname === '/api/auth/me' && req.method === 'GET') {
-      const db = readDb();
-      const auth = getAuthenticatedSession(req, db);
+      const db = await readDb();
+      const auth = await getAuthenticatedSession(req, db);
       if (!auth) {
         return sendJson(res, 200, { authenticated: false });
       }
@@ -322,7 +386,7 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 400, { error: 'Password must be at least 6 characters.' });
       }
 
-      const db = readDb();
+      const db = await readDb();
       if (db.users.some((u) => u.username === username)) {
         return sendJson(res, 409, { error: 'That username is already taken. Try another or sign in.' });
       }
@@ -342,13 +406,13 @@ const server = http.createServer(async (req, res) => {
       db.userData[user.id] = createEmptyUserWorkspace();
 
       const rawToken = issueSessionForUser(db, user);
-      writeDb(db);
+      await writeDb(db);
 
       return sendJson(
         res,
         201,
         { user: { id: user.id, username: user.username, name: user.name } },
-        { 'Set-Cookie': buildSessionCookie(rawToken, Math.floor(SESSION_TTL_MS / 1000)) }
+        { 'Set-Cookie': buildSessionCookie(req, rawToken, Math.floor(SESSION_TTL_MS / 1000)) }
       );
     }
 
@@ -361,7 +425,7 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 400, { error: 'Username and password are required.' });
       }
 
-      const db = readDb();
+      const db = await readDb();
       const user = db.users.find((u) => u.username === username);
       if (!user || !verifyPassword(password, user.passwordSalt, user.passwordHash)) {
         return sendJson(res, 401, { error: 'Invalid username or password.' });
@@ -370,35 +434,35 @@ const server = http.createServer(async (req, res) => {
       user.lastLoginAt = new Date().toISOString();
       getUserWorkspace(db, user.id);
       const rawToken = issueSessionForUser(db, user);
-      writeDb(db);
+      await writeDb(db);
 
       return sendJson(
         res,
         200,
         { user: { id: user.id, username: user.username, name: user.name } },
-        { 'Set-Cookie': buildSessionCookie(rawToken, Math.floor(SESSION_TTL_MS / 1000)) }
+        { 'Set-Cookie': buildSessionCookie(req, rawToken, Math.floor(SESSION_TTL_MS / 1000)) }
       );
     }
 
     if (pathname === '/api/auth/logout' && req.method === 'POST') {
-      const db = readDb();
-      const auth = getAuthenticatedSession(req, db);
+      const db = await readDb();
+      const auth = await getAuthenticatedSession(req, db);
       if (auth) {
         delete db.sessions[auth.tokenHash];
-        writeDb(db);
+        await writeDb(db);
       }
       return sendJson(
         res,
         200,
         { ok: true },
-        { 'Set-Cookie': buildSessionCookie('', 0) }
+        { 'Set-Cookie': buildSessionCookie(req, '', 0) }
       );
     }
 
     // --- Protected Per-User API Routes ---
     if (pathname.startsWith('/api/')) {
-      const db = readDb();
-      const auth = getAuthenticatedSession(req, db);
+      const db = await readDb();
+      const auth = await getAuthenticatedSession(req, db);
       if (!auth) {
         return sendJson(res, 401, { error: 'Authentication required' });
       }
@@ -411,7 +475,7 @@ const server = http.createServer(async (req, res) => {
         const name = String(body.name || '').trim().slice(0, 48);
         if (!name) return sendJson(res, 400, { error: 'Name cannot be empty' });
         auth.user.name = name;
-        writeDb(db);
+        await writeDb(db);
         return sendJson(res, 200, { id: auth.user.id, username: auth.user.username, name: auth.user.name });
       }
 
@@ -433,7 +497,7 @@ const server = http.createServer(async (req, res) => {
         };
         ws.expenses.push(expense);
         db.userData[userId] = ws;
-        writeDb(db);
+        await writeDb(db);
         return sendJson(res, 201, expense);
       }
 
@@ -452,7 +516,7 @@ const server = http.createServer(async (req, res) => {
           updatedAt: new Date().toISOString()
         };
         db.userData[userId] = ws;
-        writeDb(db);
+        await writeDb(db);
         return sendJson(res, 200, ws.expenses[index]);
       }
 
@@ -464,7 +528,7 @@ const server = http.createServer(async (req, res) => {
         }
         ws.expenses = next;
         db.userData[userId] = ws;
-        writeDb(db);
+        await writeDb(db);
         return sendJson(res, 200, { deleted: id });
       }
 
@@ -488,7 +552,7 @@ const server = http.createServer(async (req, res) => {
         const category = { id, name, icon, color };
         ws.categories.push(category);
         db.userData[userId] = ws;
-        writeDb(db);
+        await writeDb(db);
         return sendJson(res, 201, category);
       }
 
@@ -510,7 +574,7 @@ const server = http.createServer(async (req, res) => {
           }
         }
         db.userData[userId] = ws;
-        writeDb(db);
+        await writeDb(db);
         return sendJson(res, 200, {
           deleted: id,
           reassignedTo: fallbackCat.id,
@@ -528,7 +592,7 @@ const server = http.createServer(async (req, res) => {
           ws.settings.monthlyBudget = Number.isFinite(budget) && budget >= 0 ? budget : 0;
         }
         db.userData[userId] = ws;
-        writeDb(db);
+        await writeDb(db);
         return sendJson(res, 200, ws.settings);
       }
 
@@ -560,7 +624,7 @@ const server = http.createServer(async (req, res) => {
           };
         }
         db.userData[userId] = ws;
-        writeDb(db);
+        await writeDb(db);
         return sendJson(res, 200, ws);
       }
 
@@ -575,7 +639,7 @@ const server = http.createServer(async (req, res) => {
   } catch (err) {
     sendJson(res, 500, { error: err.message || 'Internal server error' });
   }
-});
+}
 
 function getLanUrls(port) {
   const urls = [];
@@ -591,11 +655,16 @@ function getLanUrls(port) {
   return urls;
 }
 
-ensureDb();
-server.listen(PORT, '0.0.0.0', () => {
-  console.log(`PocketFlow Expense Tracker running locally at http://127.0.0.1:${PORT}`);
-  const lanUrls = getLanUrls(PORT);
-  if (lanUrls.length) {
-    console.log(`Network / Mobile URLs: ${lanUrls.join(', ')}`);
-  }
-});
+if (require.main === module) {
+  ensureLocalDb();
+  const server = http.createServer(handleRequest);
+  server.listen(PORT, '0.0.0.0', () => {
+    console.log(`PocketFlow Expense Tracker running locally at http://127.0.0.1:${PORT}`);
+    const lanUrls = getLanUrls(PORT);
+    if (lanUrls.length) {
+      console.log(`Network / Mobile URLs: ${lanUrls.join(', ')}`);
+    }
+  });
+}
+
+module.exports = handleRequest;

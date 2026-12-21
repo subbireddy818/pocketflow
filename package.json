@@ -1,9 +1,11 @@
 {
-  "name": "personal-expense-tracker",
+  "name": "pocketflow",
   "version": "1.0.0",
-  "description": "Personal monthly expense tracker with Year > Month > Date > Hour drilldown and local JSON persistence.",
-  "main": "server.js",
+  "description": "Multi-user personal monthly expense tracker with Year > Month > Date > Hour drilldown.",
   "scripts": {
     "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=20.0.0"
   }
 }
