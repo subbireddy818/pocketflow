@@ -343,8 +343,9 @@ function serveStatic(req, res, pathname) {
 }
 
 async function handleRequest(req, res) {
-  const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
-  const pathname = url.pathname;
+  const rawReqUrl = req.url || '/';
+  const url = new URL(rawReqUrl, `http://${req.headers.host || 'localhost'}`);
+  const pathname = url.pathname.replace(/\/+$/, '') || '/';
 
   try {
     if (pathname === '/api/health' && req.method === 'GET') {
@@ -460,7 +461,17 @@ async function handleRequest(req, res) {
     }
 
     // --- Protected Per-User API Routes ---
-    if (pathname.startsWith('/api/')) {
+    const isProtectedRoute =
+      pathname === '/api/auth/profile' ||
+      pathname === '/api/state' ||
+      pathname === '/api/expenses' ||
+      pathname.startsWith('/api/expenses/') ||
+      pathname === '/api/categories' ||
+      pathname.startsWith('/api/categories/') ||
+      pathname === '/api/settings' ||
+      pathname === '/api/import';
+
+    if (isProtectedRoute) {
       const db = await readDb();
       const auth = await getAuthenticatedSession(req, db);
       if (!auth) {
@@ -629,6 +640,14 @@ async function handleRequest(req, res) {
       }
 
       return sendJson(res, 404, { error: 'Not found' });
+    }
+
+    if (pathname.startsWith('/api/')) {
+      return sendJson(res, 404, {
+        error: 'API route not found',
+        pathname,
+        rawReqUrl
+      });
     }
 
     if (req.method === 'GET') {
