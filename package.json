@@ -1,0 +1,9 @@
+{
+  "name": "personal-expense-tracker",
+  "version": "1.0.0",
+  "description": "Personal monthly expense tracker with Year > Month > Date > Hour drilldown and local JSON persistence.",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  }
+}
