@@ -36,6 +36,7 @@ function extractForwardedPath(req, parsed) {
 module.exports = async (req, res) => {
   const parsed = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
   const extracted = extractForwardedPath(req, parsed);
+  let targetUrl = req.url || '/';
   if (extracted) {
     let clean = String(extracted).replace(/^\/+/, '');
     if (clean && !clean.startsWith('api/')) {
@@ -43,8 +44,8 @@ module.exports = async (req, res) => {
     }
     if (clean) {
       const qs = parsed.searchParams.toString();
-      req.url = `/${clean}${qs ? `?${qs}` : ''}`;
+      targetUrl = `/${clean}${qs ? `?${qs}` : ''}`;
     }
   }
-  return handleRequest(req, res);
+  return handleRequest(req, res, targetUrl);
 };

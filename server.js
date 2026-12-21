@@ -342,8 +342,8 @@ function serveStatic(req, res, pathname) {
   });
 }
 
-async function handleRequest(req, res) {
-  const rawReqUrl = req.url || '/';
+async function handleRequest(req, res, overrideUrl = null) {
+  const rawReqUrl = overrideUrl || req.url || '/';
   const url = new URL(rawReqUrl, `http://${req.headers.host || 'localhost'}`);
   const pathname = url.pathname.replace(/\/+$/, '') || '/';
 
