@@ -342,15 +342,52 @@ function serveStatic(req, res, pathname) {
   });
 }
 
+function resolveTargetUrl(req, overrideUrl = null) {
+  const raw = overrideUrl || req.url || '/';
+  const parsed = new URL(raw, `http://${req.headers.host || 'localhost'}`);
+  const cleanPath = parsed.pathname.replace(/\/+$/, '') || '/';
+
+  if (cleanPath === '/api/index' || cleanPath === '/api/index.js' || cleanPath === '/api') {
+    const fromSearch = parsed.searchParams.getAll('path');
+    const fromLegacy = parsed.searchParams.getAll('__route');
+    const qPath = req.query?.path ?? req.query?.__route;
+    let extracted = null;
+
+    if (fromSearch.length > 0) {
+      parsed.searchParams.delete('path');
+      extracted = fromSearch.join('/');
+    } else if (fromLegacy.length > 0) {
+      parsed.searchParams.delete('__route');
+      extracted = fromLegacy.join('/');
+    } else if (qPath) {
+      extracted = Array.isArray(qPath) ? qPath.join('/') : String(qPath);
+    }
+
+    if (extracted) {
+      let clean = String(extracted).replace(/^\/+/, '');
+      if (clean && !clean.startsWith('api/')) {
+        clean = `api/${clean}`;
+      }
+      if (clean) {
+        const qs = parsed.searchParams.toString();
+        return new URL(`/${clean}${qs ? `?${qs}` : ''}`, `http://${req.headers.host || 'localhost'}`);
+      }
+    }
+  }
+
+  return parsed;
+}
+
 async function handleRequest(req, res, overrideUrl = null) {
   const rawReqUrl = overrideUrl || req.url || '/';
-  const url = new URL(rawReqUrl, `http://${req.headers.host || 'localhost'}`);
+  const url = resolveTargetUrl(req, overrideUrl);
   const pathname = url.pathname.replace(/\/+$/, '') || '/';
 
   try {
     if (pathname === '/api/health' && req.method === 'GET') {
       return sendJson(res, 200, {
         ok: true,
+        build: 'v4',
         storage: USE_KV ? 'kv' : (IS_VERCEL ? 'tmp' : 'local-file')
       });
     }
@@ -645,6 +682,7 @@ async function handleRequest(req, res, overrideUrl = null) {
     if (pathname.startsWith('/api/')) {
       return sendJson(res, 404, {
         error: 'API route not found',
+        build: 'v4',
         pathname,
         rawReqUrl
       });
